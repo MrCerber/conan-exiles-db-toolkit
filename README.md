@@ -71,12 +71,9 @@ conan-exiles-db-toolkit/
 ## 📦 Установка
 
 ```bash
-git clone https://github.com/USERNAME/conan-exiles-db-toolkit.git
+git clone https://github.com/MrCerber/conan-exiles-db-toolkit.git
 cd conan-exiles-db-toolkit
 ```
-
-> [!NOTE]
-> Замените `USERNAME` на ваш GitHub-логин после создания репозитория.
 
 **Зависимости:**
 

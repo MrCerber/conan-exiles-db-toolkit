@@ -1,5 +1,5 @@
 .print ''
-.print '=== [CLEAN-ORPHANED] Очистка осиротевших объектов ==='
+.print '=== [6] Cleaning orphaned objects ==='
 DELETE FROM actor_position WHERE id NOT IN (SELECT object_id FROM properties);
 DELETE FROM properties WHERE object_id NOT IN (SELECT id FROM actor_position);
 DELETE FROM building_instances WHERE object_id NOT IN (SELECT id FROM actor_position);

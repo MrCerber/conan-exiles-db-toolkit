@@ -1,3 +1,3 @@
 .print ''
-.print '=== [INTEGRITY-AFTER] Финальная проверка целостности ==='
+.print '=== [13] Integrity check (after) ==='
 PRAGMA integrity_check;

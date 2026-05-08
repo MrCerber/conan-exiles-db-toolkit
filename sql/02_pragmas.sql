@@ -1,5 +1,5 @@
 .print ''
-.print '=== [PRAGMAS] Применение PRAGMA для производительности ==='
+.print '=== [2] Applying performance PRAGMAs ==='
 PRAGMA synchronous = NORMAL;
 PRAGMA journal_mode = WAL;
 PRAGMA cache_size = -64000;

@@ -30,35 +30,62 @@ function Get-Cfg {
     return $Default
 }
 
+function Init-LogFile {
+    if (-not $LogsEnabled) {
+        return
+    }
+    if (-not (Test-Path $LogDir)) {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    }
+    $ts = Get-Date -Format "yyyyMMdd_HHmmss"
+    $script:CurrentLogFile = Join-Path $LogDir "conan_toolkit_$ts.log"
+    @(
+        "=== Conan Exiles DB Toolkit log ==="
+        "Started: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        "DB:      $DbPath"
+        "Backups: $BackupDir"
+        "==================================="
+        ""
+    ) | Set-Content -Path $script:CurrentLogFile -Encoding UTF8
+
+    Get-ChildItem -Path $LogDir -Filter "conan_toolkit_*.log" -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$LogsRetentionDays) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 function Log {
     param([string]$Message, [string]$Color = "White")
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    Write-Host "[$ts] $Message" -ForegroundColor $Color
+    $line = "[$ts] $Message"
+    Write-Host $line -ForegroundColor $Color
+    if ($script:CurrentLogFile) {
+        Add-Content -Path $script:CurrentLogFile -Value $line -ErrorAction SilentlyContinue
+    }
 }
 
-function LogErr  { param([string]$m) Log "ОШИБКА: $m" "Red" }
-function LogWarn { param([string]$m) Log "ВНИМАНИЕ: $m" "Yellow" }
+function LogErr  { param([string]$m) Log "ERROR: $m" "Red" }
+function LogWarn { param([string]$m) Log "WARN: $m" "Yellow" }
 function LogOk   { param([string]$m) Log "OK: $m" "Green" }
 
 if (-not (Test-Path $ConfigFile)) {
-    LogErr "Конфигурационный файл не найден: $ConfigFile"
+    LogErr "Config file not found: $ConfigFile"
     exit 1
 }
 
 $Cfg = Read-Ini -Path $ConfigFile
 
-$ServerDir   = Get-Cfg paths server_dir
 $DbPath      = Get-Cfg paths db_path
 $BackupDir   = Get-Cfg paths backup_dir
+$LogDir      = Get-Cfg paths log_dir "./logs"
 $Sqlite3Exe  = Get-Cfg paths sqlite3_exe "sqlite3.exe"
-
-$ServiceName = Get-Cfg service service_name
-$ServiceType = Get-Cfg service service_type "service"
-$ProcessName = Get-Cfg service process_name "ConanSandboxServer"
 
 $BackupEnabled  = (Get-Cfg backup enabled "true") -eq "true"
 $BackupCompress = (Get-Cfg backup compress "true") -eq "true"
 $RetentionDays  = [int](Get-Cfg backup retention_days 7)
+
+$LogsEnabled        = (Get-Cfg logs enabled "true") -eq "true"
+$LogsRetentionDays  = [int](Get-Cfg logs retention_days 30)
+$CurrentLogFile     = $null
 
 $InactiveDays         = [int](Get-Cfg criteria inactive_player_days 30)
 $LargeBuildingPieces  = [int](Get-Cfg criteria large_building_pieces 1000)
@@ -80,93 +107,188 @@ function Add-Op {
 
 function Load-Operations {
     $Operations.Clear()
-    Add-Op integrity_before  "Проверка целостности БД (до)"           ((Get-Cfg operations integrity_check_before "true") -eq "true")           "01_integrity_before.sql"
-    Add-Op pragmas           "Применение PRAGMA для производительности" ((Get-Cfg operations apply_pragmas "true") -eq "true")                  "02_pragmas.sql"
-    Add-Op stats_before      "Статистика БД (до)"                     $true                                                                     "03_stats_before.sql"
-    Add-Op remove_bedrolls   "Удаление спальников"                    ((Get-Cfg operations remove_bedrolls "true") -eq "true")                  "04_remove_bedrolls.sql"
-    Add-Op remove_campfires  "Удаление костров"                       ((Get-Cfg operations remove_campfires "true") -eq "true")                 "05_remove_campfires.sql"
-    Add-Op clean_orphaned    "Очистка осиротевших объектов"           ((Get-Cfg operations clean_orphaned_objects "true") -eq "true")           "06_clean_orphaned.sql"
-    Add-Op remove_inactive   "Удаление построек неактивных игроков ($InactiveDays+ дней)" ((Get-Cfg operations remove_inactive_player_buildings "false") -eq "true") "07_remove_inactive_buildings.sql"
-    Add-Op remove_decay      "Удаление построек без владельца (decay)" ((Get-Cfg operations remove_decay_buildings "true") -eq "true")          "08_remove_decay.sql"
-    Add-Op reindex           "REINDEX (перестроение индексов)"        ((Get-Cfg operations reindex "true") -eq "true")                          "09_reindex.sql"
-    Add-Op analyze           "ANALYZE (статистика для query planner)" ((Get-Cfg operations analyze "true") -eq "true")                          "10_analyze.sql"
-    Add-Op vacuum            "VACUUM (дефрагментация и сжатие)"       ((Get-Cfg operations vacuum "true") -eq "true")                           "11_vacuum.sql"
-    Add-Op stats_after       "Статистика БД (после)"                  $true                                                                     "12_stats_after.sql"
-    Add-Op integrity_after   "Проверка целостности БД (после)"        ((Get-Cfg operations integrity_check_after "true") -eq "true")            "13_integrity_after.sql"
+    Add-Op integrity_before  "Integrity check (before)"                  ((Get-Cfg operations integrity_check_before "true") -eq "true")           "01_integrity_before.sql"
+    Add-Op pragmas           "Apply performance PRAGMAs"                 ((Get-Cfg operations apply_pragmas "true") -eq "true")                    "02_pragmas.sql"
+    Add-Op stats_before      "DB stats (before)"                         $true                                                                     "03_stats_before.sql"
+    Add-Op remove_bedrolls   "Remove bedrolls"                           ((Get-Cfg operations remove_bedrolls "true") -eq "true")                  "04_remove_bedrolls.sql"
+    Add-Op remove_campfires  "Remove campfires"                          ((Get-Cfg operations remove_campfires "true") -eq "true")                 "05_remove_campfires.sql"
+    Add-Op clean_orphaned    "Clean orphaned objects"                    ((Get-Cfg operations clean_orphaned_objects "true") -eq "true")           "06_clean_orphaned.sql"
+    Add-Op remove_inactive   "Remove buildings of inactive players ($InactiveDays+ days)" ((Get-Cfg operations remove_inactive_player_buildings "false") -eq "true") "07_remove_inactive_buildings.sql"
+    Add-Op remove_decay      "Remove buildings without owner (decay)"    ((Get-Cfg operations remove_decay_buildings "true") -eq "true")           "08_remove_decay.sql"
+    Add-Op reindex           "REINDEX (rebuild indexes)"                 ((Get-Cfg operations reindex "true") -eq "true")                          "09_reindex.sql"
+    Add-Op analyze           "ANALYZE (query planner statistics)"        ((Get-Cfg operations analyze "true") -eq "true")                          "10_analyze.sql"
+    Add-Op vacuum            "VACUUM (defragment and shrink)"            ((Get-Cfg operations vacuum "true") -eq "true")                           "11_vacuum.sql"
+    Add-Op stats_after       "DB stats (after)"                          $true                                                                     "12_stats_after.sql"
+    Add-Op integrity_after   "Integrity check (after)"                   ((Get-Cfg operations integrity_check_after "true") -eq "true")            "13_integrity_after.sql"
 }
 
-function Print-Header {
+function Print-Banner {
     Clear-Host
     Write-Host ""
-    Write-Host "════════════════════════════════════════════════════════════════" -ForegroundColor Cyan
-    Write-Host "    🗡️  CONAN EXILES DB TOOLKIT — главное меню" -ForegroundColor Cyan
-    Write-Host "════════════════════════════════════════════════════════════════" -ForegroundColor Cyan
+    Write-Host "================================================================" -ForegroundColor Cyan
+    Write-Host "    CONAN EXILES DB TOOLKIT" -ForegroundColor Cyan
+    Write-Host "================================================================" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "БД:     $DbPath"
-    Write-Host "Сервис: $ServiceName ($ServiceType)"
-    Write-Host "Бэкапы: $BackupDir (хранение: $RetentionDays дней)"
+    Write-Host "DB:      $DbPath" -ForegroundColor DarkGray
+    Write-Host "Backups: $BackupDir" -ForegroundColor DarkGray
     Write-Host ""
+}
+
+function Draw-MainMenu {
+    param([int]$Cursor)
+    Print-Banner
+    Write-Host "Choose action:" -ForegroundColor White
+    Write-Host ""
+    $items = @(
+        "Diagnostics",
+        "DB maintenance",
+        "Backup only",
+        "Show config",
+        "Exit"
+    )
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        if ($i -eq $Cursor) {
+            Write-Host "  > $($items[$i])" -ForegroundColor Cyan
+        } else {
+            Write-Host "    $($items[$i])"
+        }
+    }
+    Write-Host ""
+    Write-Host "Up/Down navigate  Enter select  Q quit" -ForegroundColor DarkGray
+}
+
+function Main-Menu {
+    $cursor = 0
+    $itemsCount = 5
+    [System.Console]::CursorVisible = $false
+    try {
+        while ($true) {
+            Draw-MainMenu -Cursor $cursor
+            $key = [System.Console]::ReadKey($true)
+            switch ($key.Key) {
+                "UpArrow"   { $cursor = ($cursor - 1 + $itemsCount) % $itemsCount }
+                "DownArrow" { $cursor = ($cursor + 1) % $itemsCount }
+                "Enter" {
+                    [System.Console]::CursorVisible = $true
+                    switch ($cursor) {
+                        0 { Run-Diagnostics; Pause-Menu }
+                        1 { Maintenance-Menu }
+                        2 { Backup-Only; Pause-Menu }
+                        3 { Show-Config; Pause-Menu }
+                        4 { Clear-Host; Write-Host "Bye."; return }
+                    }
+                    [System.Console]::CursorVisible = $false
+                }
+                "Escape" { Clear-Host; Write-Host "Bye."; return }
+                "Q"      { Clear-Host; Write-Host "Bye."; return }
+            }
+        }
+    } finally {
+        [System.Console]::CursorVisible = $true
+    }
+}
+
+function Draw-MaintenanceMenu {
+    param([int]$Cursor)
+    Print-Banner
+    Write-Host "Choose operations to run:" -ForegroundColor White
+    Write-Host ""
+    for ($i = 0; $i -lt $Operations.Count; $i++) {
+        $op = $Operations[$i]
+        $isCursor = ($i -eq $Cursor)
+
+        if ($isCursor) {
+            Write-Host "  " -NoNewline
+            Write-Host "> " -ForegroundColor Cyan -NoNewline
+        } else {
+            Write-Host "    " -NoNewline
+        }
+
+        if ($op.State) {
+            Write-Host "[" -NoNewline
+            Write-Host "x" -ForegroundColor Green -NoNewline
+            Write-Host "] " -NoNewline
+        } else {
+            Write-Host "[ ] " -NoNewline
+        }
+
+        if ($isCursor) {
+            Write-Host $op.Label -ForegroundColor Cyan
+        } else {
+            Write-Host $op.Label
+        }
+    }
+    Write-Host ""
+    Write-Host "Up/Down navigate  SPACE toggle  A select all  S deselect all" -ForegroundColor DarkGray
+    Write-Host "D defaults  ENTER run  Q back" -ForegroundColor DarkGray
+}
+
+function Maintenance-Menu {
+    Load-Operations
+    $cursor = 0
+    [System.Console]::CursorVisible = $false
+    try {
+        while ($true) {
+            Draw-MaintenanceMenu -Cursor $cursor
+            $key = [System.Console]::ReadKey($true)
+            switch ($key.Key) {
+                "UpArrow"   { $cursor = ($cursor - 1 + $Operations.Count) % $Operations.Count }
+                "DownArrow" { $cursor = ($cursor + 1) % $Operations.Count }
+                "Spacebar"  { $Operations[$cursor].State = -not $Operations[$cursor].State }
+                "A"         { foreach ($op in $Operations) { $op.State = $true } }
+                "S"         { foreach ($op in $Operations) { $op.State = $false } }
+                "D"         { Load-Operations }
+                "Enter" {
+                    [System.Console]::CursorVisible = $true
+                    Run-Maintenance
+                    Pause-Menu
+                    Load-Operations
+                    [System.Console]::CursorVisible = $false
+                }
+                "Escape" { return }
+                "Q"      { return }
+            }
+        }
+    } finally {
+        [System.Console]::CursorVisible = $true
+    }
 }
 
 function Pause-Menu {
     Write-Host ""
-    Read-Host "Нажмите Enter для продолжения"
+    Write-Host "Press any key to continue..." -ForegroundColor DarkGray
+    [System.Console]::ReadKey($true) | Out-Null
 }
 
 function Show-Config {
-    Print-Header
-    Write-Host "Текущая конфигурация ($ConfigFile):" -ForegroundColor White
+    Print-Banner
+    Write-Host "Current config: $ConfigFile" -ForegroundColor White
     Write-Host ""
     Get-Content $ConfigFile
 }
 
-function Stop-Server {
-    Log "Остановка сервера..."
+function Test-DbLocked {
     try {
-        if ($ServiceType -eq "service") {
-            Stop-Service -Name $ServiceName -Force -ErrorAction Stop
-            Start-Sleep -Seconds 5
-        } elseif ($ServiceType -eq "process") {
-            Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force
-            Start-Sleep -Seconds 5
-        }
+        $stream = [System.IO.File]::Open($DbPath, "Open", "ReadWrite", "None")
+        $stream.Close()
+        return $false
     } catch {
-        LogWarn "Не удалось остановить через службу. Попытка завершить процесс..."
-        Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force
-        Start-Sleep -Seconds 5
+        return $true
     }
-
-    for ($i = 1; $i -le 30; $i++) {
-        try {
-            $stream = [System.IO.File]::Open($DbPath, "Open", "Read", "None")
-            $stream.Close()
-            return $true
-        } catch {
-            Log "БД заблокирована, ожидание... ($i/30)"
-            Start-Sleep -Seconds 2
-        }
-    }
-    LogErr "БД остаётся заблокированной"
-    return $false
 }
 
-function Start-Server {
-    Log "Запуск сервера..."
-    try {
-        if ($ServiceType -eq "service") {
-            Start-Service -Name $ServiceName -ErrorAction Stop
-            LogOk "Сервер запущен"
-        } else {
-            LogWarn "Тип сервиса '$ServiceType' — запустите вручную"
-        }
-    } catch {
-        LogWarn "Запуск не удался: $_"
+function Ensure-DbUnlocked {
+    if (Test-DbLocked) {
+        LogErr "DB is locked - another process is using the file"
+        LogErr "Stop the server/game and try again"
+        return $false
     }
+    return $true
 }
 
 function Create-Backup {
     if (-not $BackupEnabled) {
-        LogWarn "Бэкап отключён в конфигурации"
+        LogWarn "Backup disabled in config"
         return $null
     }
     if (-not (Test-Path $BackupDir)) {
@@ -175,51 +297,52 @@ function Create-Backup {
     $ts = Get-Date -Format "yyyyMMdd_HHmmss"
     $dbName = Split-Path $DbPath -Leaf
     $backupFile = Join-Path $BackupDir "$dbName.$ts.bak"
-    Log "Создание резервной копии: $backupFile"
+    Log "Creating backup: $backupFile"
     Copy-Item -Path $DbPath -Destination $backupFile
 
     if ($BackupCompress) {
         Compress-Archive -Path $backupFile -DestinationPath "$backupFile.zip" -Force
         Remove-Item $backupFile
         $backupFile = "$backupFile.zip"
-        LogOk "Бэкап сжат: $backupFile"
+        LogOk "Backup compressed: $backupFile"
     } else {
-        LogOk "Бэкап создан: $backupFile"
+        LogOk "Backup created: $backupFile"
     }
 
     Get-ChildItem -Path $BackupDir -Filter "$dbName.*.bak*" |
         Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$RetentionDays) } |
         Remove-Item -Force
-    Log "Старые бэкапы (>$RetentionDays дней) удалены"
+    Log "Old backups (>$RetentionDays days) removed"
     return $backupFile
 }
 
 function Backup-Only {
-    Print-Header
-    Write-Host "Создание резервной копии" -ForegroundColor White
+    Init-LogFile
+    Print-Banner
+    Write-Host "Creating backup" -ForegroundColor White
     Write-Host ""
-    if (-not (Stop-Server)) {
-        LogErr "Не удалось остановить сервер"
+    if (-not (Ensure-DbUnlocked)) {
         return
     }
     Create-Backup | Out-Null
-    Start-Server
+    if ($script:CurrentLogFile) { Log "Log saved: $script:CurrentLogFile" }
 }
 
 function Run-Diagnostics {
-    Print-Header
-    Write-Host "Запуск диагностики" -ForegroundColor White
+    Init-LogFile
+    Print-Banner
+    Write-Host "Running diagnostics" -ForegroundColor White
     Write-Host ""
 
     if (-not (Test-Path $DbPath)) {
-        LogErr "БД не найдена: $DbPath"
+        LogErr "DB not found: $DbPath"
         return
     }
 
     $tmpDb = Join-Path $env:TEMP "conan_diag_$PID.db"
     $tmpSql = Join-Path $env:TEMP "conan_diag_$PID.sql"
 
-    Log "Копирование БД для безопасной диагностики..."
+    Log "Copying DB for safe diagnostics..."
     Copy-Item -Path $DbPath -Destination $tmpDb -Force
 
     $sql = Get-Content (Join-Path $SqlDir "diagnostics.sql") -Raw
@@ -230,50 +353,58 @@ function Run-Diagnostics {
     $sql = $sql -replace '\{\{INACTIVE_PLAYERS_LIMIT\}\}', $InactivePlayersLimit
     Set-Content -Path $tmpSql -Value $sql
 
-    Get-Content $tmpSql | & $Sqlite3Exe $tmpDb
+    $output = Get-Content $tmpSql | & $Sqlite3Exe $tmpDb
+    $output | ForEach-Object {
+        Write-Host $_
+        if ($script:CurrentLogFile) {
+            Add-Content -Path $script:CurrentLogFile -Value $_ -ErrorAction SilentlyContinue
+        }
+    }
 
     Remove-Item $tmpDb, $tmpSql -ErrorAction SilentlyContinue
-    LogOk "Диагностика завершена"
+    LogOk "Diagnostics done"
+    if ($script:CurrentLogFile) { Log "Log saved: $script:CurrentLogFile" }
 }
 
 function Run-Maintenance {
-    Print-Header
-    Write-Host "Запуск обслуживания БД" -ForegroundColor White
+    Init-LogFile
+    Print-Banner
+    Write-Host "Running DB maintenance" -ForegroundColor White
     Write-Host ""
 
     $selected = $Operations | Where-Object { $_.State }
     if ($selected.Count -eq 0) {
-        LogWarn "Не выбрано ни одной операции"
+        LogWarn "No operations selected"
         return
     }
 
-    Write-Host "Будут выполнены следующие операции:" -ForegroundColor Yellow
+    Write-Host "The following operations will run:" -ForegroundColor Yellow
     foreach ($op in $selected) {
-        Write-Host "  ✓ $($op.Label)" -ForegroundColor Green
+        Write-Host "  x $($op.Label)" -ForegroundColor Green
     }
     Write-Host ""
 
-    Write-Host "⚠  ВНИМАНИЕ: убедитесь, что у вас есть свежий ручной бэкап БД!" -ForegroundColor Red
-    Write-Host "   Автоматический бэкап не заменяет ваши собственные резервные копии." -ForegroundColor Red
+    Write-Host "WARNING - Before running:" -ForegroundColor Red
+    Write-Host "  1. Stop the server or close the game" -ForegroundColor Red
+    Write-Host "  2. Make a manual backup of the DB" -ForegroundColor Red
     Write-Host ""
 
     if ($RequireConfirmation) {
-        $confirm = Read-Host "Продолжить? [y/N]"
+        $confirm = Read-Host "Server stopped and backup made? Continue? [y/N]"
         if ($confirm -ne "y" -and $confirm -ne "Y") {
-            LogWarn "Отменено пользователем"
+            LogWarn "Cancelled by user"
             return
         }
     }
 
-    if (-not (Stop-Server)) {
-        LogErr "Не удалось остановить сервер"
+    if (-not (Ensure-DbUnlocked)) {
         return
     }
 
     $backupFile = Create-Backup
 
     $sizeBefore = (Get-Item $DbPath).Length / 1MB
-    Log ("Размер БД до: {0:N2} МБ" -f $sizeBefore)
+    Log ("DB size before: {0:N2} MB" -f $sizeBefore)
 
     $combinedSql = Join-Path $env:TEMP "conan_maint_$PID.sql"
     "" | Set-Content $combinedSql
@@ -281,7 +412,7 @@ function Run-Maintenance {
     foreach ($op in $selected) {
         $sqlFile = Join-Path $SqlDir $op.File
         if (-not (Test-Path $sqlFile)) {
-            LogWarn "SQL-файл не найден: $sqlFile (пропуск)"
+            LogWarn "SQL file not found: $sqlFile (skip)"
             continue
         }
         $content = Get-Content $sqlFile -Raw
@@ -291,22 +422,28 @@ function Run-Maintenance {
         Add-Content -Path $combinedSql -Value ""
     }
 
-    Log "Выполнение SQL-операций..."
+    Log "Running SQL operations..."
     $success = $false
     try {
-        Get-Content $combinedSql | & $Sqlite3Exe $DbPath
+        $output = Get-Content $combinedSql | & $Sqlite3Exe $DbPath
+        $output | ForEach-Object {
+            Write-Host $_
+            if ($script:CurrentLogFile) {
+                Add-Content -Path $script:CurrentLogFile -Value $_ -ErrorAction SilentlyContinue
+            }
+        }
         if ($LASTEXITCODE -eq 0) {
             $success = $true
-            LogOk "Обслуживание завершено успешно"
+            LogOk "Maintenance completed successfully"
         } else {
-            LogErr "sqlite3 вернул код $LASTEXITCODE"
+            LogErr "sqlite3 returned exit code $LASTEXITCODE"
         }
     } catch {
-        LogErr "Ошибка: $_"
+        LogErr "Error: $_"
     }
 
     if (-not $success -and $backupFile -and (Test-Path $backupFile)) {
-        LogWarn "Восстановление из бэкапа: $backupFile"
+        LogWarn "Restoring from backup: $backupFile"
         if ($backupFile.EndsWith(".zip")) {
             Expand-Archive -Path $backupFile -DestinationPath $BackupDir -Force
             $extractedName = (Split-Path $backupFile -Leaf) -replace '\.zip$',''
@@ -316,89 +453,24 @@ function Run-Maintenance {
         } else {
             Copy-Item -Path $backupFile -Destination $DbPath -Force
         }
-        LogOk "БД восстановлена из бэкапа"
+        LogOk "DB restored from backup"
     }
 
     Remove-Item $combinedSql -ErrorAction SilentlyContinue
 
     $sizeAfter = (Get-Item $DbPath).Length / 1MB
-    Log ("Размер БД после: {0:N2} МБ" -f $sizeAfter)
+    Log ("DB size after: {0:N2} MB" -f $sizeAfter)
 
-    Start-Server
-}
+    if ($script:CurrentLogFile) { Log "Log saved: $script:CurrentLogFile" }
 
-function Maintenance-Menu {
-    Load-Operations
-    while ($true) {
-        Print-Header
-        Write-Host "Выберите операции для выполнения:" -ForegroundColor White
-        Write-Host ""
-        for ($i = 0; $i -lt $Operations.Count; $i++) {
-            $op = $Operations[$i]
-            if ($op.State) {
-                Write-Host ("  {0,2}) [✓] {1}" -f ($i+1), $op.Label) -ForegroundColor Green
-            } else {
-                Write-Host ("  {0,2}) [ ] {1}" -f ($i+1), $op.Label)
-            }
-        }
-        Write-Host ""
-        Write-Host "  a) Выбрать всё            n) Снять все галочки" -ForegroundColor Cyan
-        Write-Host "  d) Сбросить к дефолту     s) Запустить обслуживание" -ForegroundColor Cyan
-        Write-Host "  b) Назад в главное меню" -ForegroundColor Cyan
-        Write-Host ""
-        $cmd = Read-Host "Команда (номер для переключения / a / n / d / s / b)"
-
-        switch ($cmd) {
-            "a" { foreach ($op in $Operations) { $op.State = $true } }
-            "n" { foreach ($op in $Operations) { $op.State = $false } }
-            "d" { Load-Operations }
-            "s" { Run-Maintenance; Pause-Menu; Load-Operations }
-            "b" { return }
-            default {
-                if ($cmd -match '^\d+$') {
-                    $idx = [int]$cmd - 1
-                    if ($idx -ge 0 -and $idx -lt $Operations.Count) {
-                        $Operations[$idx].State = -not $Operations[$idx].State
-                    } else {
-                        LogWarn "Номер вне диапазона"
-                        Start-Sleep -Seconds 1
-                    }
-                } else {
-                    LogWarn "Неверная команда"
-                    Start-Sleep -Seconds 1
-                }
-            }
-        }
-    }
-}
-
-function Main-Menu {
-    while ($true) {
-        Print-Header
-        Write-Host "Выберите действие:" -ForegroundColor White
-        Write-Host ""
-        Write-Host "  1) 🔍 Диагностика (без остановки сервера)"
-        Write-Host "  2) 🧹 Обслуживание БД (с меню выбора операций)"
-        Write-Host "  3) 💾 Только создать бэкап"
-        Write-Host "  4) ⚙️  Показать текущую конфигурацию"
-        Write-Host "  5) 🚪 Выход"
-        Write-Host ""
-        $choice = Read-Host "Ваш выбор [1-5]"
-
-        switch ($choice) {
-            "1" { Run-Diagnostics; Pause-Menu }
-            "2" { Maintenance-Menu }
-            "3" { Backup-Only; Pause-Menu }
-            "4" { Show-Config; Pause-Menu }
-            "5" { Write-Host "Выход."; exit 0 }
-            default { LogWarn "Неверный выбор"; Start-Sleep -Seconds 1 }
-        }
-    }
+    Write-Host ""
+    Write-Host "Done." -ForegroundColor Green -NoNewline
+    Write-Host " You can start the server/game now." -ForegroundColor DarkGray
 }
 
 if (-not (Test-Path $DbPath)) {
-    LogErr "БД не найдена: $DbPath"
-    LogErr "Проверьте путь в $ConfigFile"
+    LogErr "DB not found: $DbPath"
+    LogErr "Check the path in $ConfigFile"
     exit 1
 }
 

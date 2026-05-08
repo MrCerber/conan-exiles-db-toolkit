@@ -1,3 +1,3 @@
 .print ''
-.print '=== [ANALYZE] Сбор статистики для query planner ==='
+.print '=== [10] ANALYZE ==='
 ANALYZE;

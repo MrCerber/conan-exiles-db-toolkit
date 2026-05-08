@@ -1,11 +1,11 @@
 .print ''
-.print '=== [REMOVE-DECAY] Удаление построек с истёкшим decay ==='
+.print '=== [8] Removing buildings without owner (decay) ==='
 
 CREATE TEMP TABLE decayed_buildings AS
 SELECT object_id FROM buildings
 WHERE owner_id NOT IN (SELECT id FROM characters);
 
-SELECT 'Заброшенных построек к удалению: ' || COUNT(*) FROM decayed_buildings;
+SELECT 'Decayed buildings to delete: ' || COUNT(*) FROM decayed_buildings;
 
 DELETE FROM building_instances WHERE object_id IN (SELECT object_id FROM decayed_buildings);
 DELETE FROM buildable_health WHERE object_id IN (SELECT object_id FROM decayed_buildings);

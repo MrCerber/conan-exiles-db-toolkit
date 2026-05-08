@@ -1,3 +1,3 @@
 .print ''
-.print '=== [VACUUM] Дефрагментация и сжатие БД ==='
+.print '=== [11] VACUUM ==='
 VACUUM;

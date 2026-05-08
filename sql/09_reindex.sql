@@ -1,3 +1,3 @@
 .print ''
-.print '=== [REINDEX] Перестроение индексов ==='
+.print '=== [9] REINDEX ==='
 REINDEX;

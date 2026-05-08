@@ -7,15 +7,56 @@ SQL_DIR="${SCRIPT_DIR}/sql"
 
 C_RESET='\033[0m'
 C_BOLD='\033[1m'
+C_DIM='\033[2m'
 C_RED='\033[0;31m'
 C_GREEN='\033[0;32m'
 C_YELLOW='\033[0;33m'
-C_BLUE='\033[0;34m'
 C_CYAN='\033[0;36m'
 
-log() { echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
-err() { log "${C_RED}ОШИБКА:${C_RESET} $*" >&2; }
-warn() { log "${C_YELLOW}ВНИМАНИЕ:${C_RESET} $*"; }
+CURSOR_HIDE='\033[?25l'
+CURSOR_SHOW='\033[?25h'
+SCREEN_CLEAR='\033[2J\033[H'
+
+cleanup_terminal() {
+    printf "${CURSOR_SHOW}${C_RESET}"
+    stty echo 2>/dev/null || true
+}
+trap cleanup_terminal EXIT INT TERM
+
+CURRENT_LOG_FILE=""
+
+init_log_file() {
+    if [ "$LOGS_ENABLED" != "true" ]; then
+        return 0
+    fi
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    local ts
+    ts=$(date +%Y%m%d_%H%M%S)
+    CURRENT_LOG_FILE="${LOG_DIR}/conan_toolkit_${ts}.log"
+    {
+        echo "=== Conan Exiles DB Toolkit log ==="
+        echo "Started: $(date '+%Y-%m-%d %H:%M:%S')"
+        echo "DB:      $DB_PATH"
+        echo "Backups: $BACKUP_DIR"
+        echo "==================================="
+        echo ""
+    } > "$CURRENT_LOG_FILE" 2>/dev/null || CURRENT_LOG_FILE=""
+    find "$LOG_DIR" -name "conan_toolkit_*.log" -mtime +"${LOGS_RETENTION_DAYS}" -delete 2>/dev/null || true
+}
+
+write_log_line() {
+    if [ -n "$CURRENT_LOG_FILE" ] && [ -w "$(dirname "$CURRENT_LOG_FILE")" ]; then
+        echo "$1" >> "$CURRENT_LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+log() {
+    local line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    echo -e "$line"
+    write_log_line "$(echo -e "$line" | sed 's/\x1b\[[0-9;]*m//g')"
+}
+err() { log "${C_RED}ERROR:${C_RESET} $*" >&2; }
+warn() { log "${C_YELLOW}WARN:${C_RESET} $*"; }
 ok() { log "${C_GREEN}OK:${C_RESET} $*"; }
 
 read_ini() {
@@ -33,23 +74,41 @@ read_ini() {
     echo "${value:-$default}"
 }
 
+read_key() {
+    local key
+    IFS= read -rsn1 key 2>/dev/null
+    if [[ "$key" == $'\x1b' ]]; then
+        read -rsn2 -t 0.01 key2 2>/dev/null || true
+        case "$key2" in
+            '[A') echo "UP" ;;
+            '[B') echo "DOWN" ;;
+            *) echo "ESC" ;;
+        esac
+    elif [[ "$key" == "" ]]; then
+        echo "ENTER"
+    elif [[ "$key" == " " ]]; then
+        echo "SPACE"
+    else
+        echo "$key"
+    fi
+}
+
 if [ ! -f "$CONFIG_FILE" ]; then
-    err "Конфигурационный файл не найден: $CONFIG_FILE"
+    err "Config file not found: $CONFIG_FILE"
     exit 1
 fi
 
-SERVER_DIR=$(read_ini paths server_dir)
 DB_PATH=$(read_ini paths db_path)
 BACKUP_DIR=$(read_ini paths backup_dir)
+LOG_DIR=$(read_ini paths log_dir ./logs)
 SQLITE3_EXE=$(read_ini paths sqlite3_exe sqlite3)
-
-SERVICE_NAME=$(read_ini service service_name)
-SERVICE_TYPE=$(read_ini service service_type systemd)
-PROCESS_NAME=$(read_ini service process_name)
 
 BACKUP_ENABLED=$(read_ini backup enabled true)
 BACKUP_COMPRESS=$(read_ini backup compress true)
 RETENTION_DAYS=$(read_ini backup retention_days 7)
+
+LOGS_ENABLED=$(read_ini logs enabled true)
+LOGS_RETENTION_DAYS=$(read_ini logs retention_days 30)
 
 INACTIVE_DAYS=$(read_ini criteria inactive_player_days 30)
 LARGE_BUILDING_PIECES=$(read_ini criteria large_building_pieces 1000)
@@ -59,11 +118,8 @@ LARGE_BUILDINGS_LIMIT=$(read_ini diagnostics large_buildings_limit 30)
 INACTIVE_PLAYERS_LIMIT=$(read_ini diagnostics inactive_players_limit 30)
 
 REQUIRE_CONFIRMATION=$(read_ini behavior require_confirmation true)
-LOG_FILE=$(read_ini behavior log_file)
 
-declare -A OPS_LABEL
-declare -A OPS_STATE
-declare -A OPS_FILE
+declare -A OPS_LABEL OPS_STATE OPS_FILE
 declare -a OPS_ORDER
 
 add_op() {
@@ -76,228 +132,225 @@ add_op() {
 
 load_operations() {
     OPS_ORDER=()
-    add_op integrity_before  "Проверка целостности БД (до)"           "$(read_ini operations integrity_check_before true)"           "01_integrity_before.sql"
-    add_op pragmas           "Применение PRAGMA для производительности" "$(read_ini operations apply_pragmas true)"                  "02_pragmas.sql"
-    add_op stats_before      "Статистика БД (до)"                     "true"                                                         "03_stats_before.sql"
-    add_op remove_bedrolls   "Удаление спальников"                    "$(read_ini operations remove_bedrolls true)"                  "04_remove_bedrolls.sql"
-    add_op remove_campfires  "Удаление костров"                       "$(read_ini operations remove_campfires true)"                 "05_remove_campfires.sql"
-    add_op clean_orphaned    "Очистка осиротевших объектов"           "$(read_ini operations clean_orphaned_objects true)"           "06_clean_orphaned.sql"
-    add_op remove_inactive   "Удаление построек неактивных игроков (${INACTIVE_DAYS}+ дней)" "$(read_ini operations remove_inactive_player_buildings false)" "07_remove_inactive_buildings.sql"
-    add_op remove_decay      "Удаление построек без владельца (decay)" "$(read_ini operations remove_decay_buildings true)"          "08_remove_decay.sql"
-    add_op reindex           "REINDEX (перестроение индексов)"        "$(read_ini operations reindex true)"                          "09_reindex.sql"
-    add_op analyze           "ANALYZE (статистика для query planner)" "$(read_ini operations analyze true)"                          "10_analyze.sql"
-    add_op vacuum            "VACUUM (дефрагментация и сжатие)"       "$(read_ini operations vacuum true)"                           "11_vacuum.sql"
-    add_op stats_after       "Статистика БД (после)"                  "true"                                                         "12_stats_after.sql"
-    add_op integrity_after   "Проверка целостности БД (после)"        "$(read_ini operations integrity_check_after true)"            "13_integrity_after.sql"
+    add_op integrity_before  "Integrity check (before)"                  "$(read_ini operations integrity_check_before true)"           "01_integrity_before.sql"
+    add_op pragmas           "Apply performance PRAGMAs"                 "$(read_ini operations apply_pragmas true)"                    "02_pragmas.sql"
+    add_op stats_before      "DB stats (before)"                         "true"                                                         "03_stats_before.sql"
+    add_op remove_bedrolls   "Remove bedrolls"                           "$(read_ini operations remove_bedrolls true)"                  "04_remove_bedrolls.sql"
+    add_op remove_campfires  "Remove campfires"                          "$(read_ini operations remove_campfires true)"                 "05_remove_campfires.sql"
+    add_op clean_orphaned    "Clean orphaned objects"                    "$(read_ini operations clean_orphaned_objects true)"           "06_clean_orphaned.sql"
+    add_op remove_inactive   "Remove buildings of inactive players (${INACTIVE_DAYS}+ days)" "$(read_ini operations remove_inactive_player_buildings false)" "07_remove_inactive_buildings.sql"
+    add_op remove_decay      "Remove buildings without owner (decay)"    "$(read_ini operations remove_decay_buildings true)"           "08_remove_decay.sql"
+    add_op reindex           "REINDEX (rebuild indexes)"                 "$(read_ini operations reindex true)"                          "09_reindex.sql"
+    add_op analyze           "ANALYZE (query planner statistics)"        "$(read_ini operations analyze true)"                          "10_analyze.sql"
+    add_op vacuum            "VACUUM (defragment and shrink)"            "$(read_ini operations vacuum true)"                           "11_vacuum.sql"
+    add_op stats_after       "DB stats (after)"                          "true"                                                         "12_stats_after.sql"
+    add_op integrity_after   "Integrity check (after)"                   "$(read_ini operations integrity_check_after true)"            "13_integrity_after.sql"
 }
 
-print_header() {
-    clear
+print_banner() {
     echo -e "${C_CYAN}${C_BOLD}"
-    echo "════════════════════════════════════════════════════════════════"
-    echo "    🗡️  CONAN EXILES DB TOOLKIT — главное меню"
-    echo "════════════════════════════════════════════════════════════════"
+    echo "================================================================"
+    echo "    CONAN EXILES DB TOOLKIT"
+    echo "================================================================"
     echo -e "${C_RESET}"
-    echo -e "${C_BOLD}БД:${C_RESET}     $DB_PATH"
-    echo -e "${C_BOLD}Сервис:${C_RESET} $SERVICE_NAME ($SERVICE_TYPE)"
-    echo -e "${C_BOLD}Бэкапы:${C_RESET} $BACKUP_DIR (хранение: ${RETENTION_DAYS} дней)"
+    echo -e "${C_DIM}DB:      $DB_PATH${C_RESET}"
+    echo -e "${C_DIM}Backups: $BACKUP_DIR${C_RESET}"
     echo ""
 }
 
+draw_main_menu() {
+    local cursor=$1
+    printf "${SCREEN_CLEAR}"
+    print_banner
+    echo -e "${C_BOLD}Choose action:${C_RESET}"
+    echo ""
+    local items=(
+        "Diagnostics"
+        "DB maintenance"
+        "Backup only"
+        "Show config"
+        "Exit"
+    )
+    for i in "${!items[@]}"; do
+        if [ "$i" -eq "$cursor" ]; then
+            echo -e "  ${C_CYAN}${C_BOLD}> ${items[$i]}${C_RESET}"
+        else
+            echo -e "    ${items[$i]}"
+        fi
+    done
+    echo ""
+    echo -e "${C_DIM}Up/Down navigate  Enter select  Q quit${C_RESET}"
+}
+
 main_menu() {
+    local cursor=0
+    local items_count=5
+    printf "${CURSOR_HIDE}"
     while true; do
-        print_header
-        echo -e "${C_BOLD}Выберите действие:${C_RESET}"
-        echo ""
-        echo "  1) 🔍 Диагностика (без остановки сервера)"
-        echo "  2) 🧹 Обслуживание БД (с меню выбора операций)"
-        echo "  3) 💾 Только создать бэкап"
-        echo "  4) ⚙️  Показать текущую конфигурацию"
-        echo "  5) 🚪 Выход"
-        echo ""
-        read -rp "Ваш выбор [1-5]: " choice
-        case "$choice" in
-            1) run_diagnostics; pause ;;
-            2) maintenance_menu ;;
-            3) backup_only; pause ;;
-            4) show_config; pause ;;
-            5) echo "Выход."; exit 0 ;;
-            *) warn "Неверный выбор"; sleep 1 ;;
+        draw_main_menu "$cursor"
+        local key
+        key=$(read_key)
+        case "$key" in
+            UP)    cursor=$(( (cursor - 1 + items_count) % items_count )) ;;
+            DOWN)  cursor=$(( (cursor + 1) % items_count )) ;;
+            ENTER)
+                printf "${CURSOR_SHOW}"
+                case "$cursor" in
+                    0) run_diagnostics; pause ;;
+                    1) maintenance_menu ;;
+                    2) backup_only; pause ;;
+                    3) show_config; pause ;;
+                    4) clear; echo "Bye."; exit 0 ;;
+                esac
+                printf "${CURSOR_HIDE}"
+                ;;
+            q|Q|ESC) printf "${CURSOR_SHOW}"; clear; echo "Bye."; exit 0 ;;
+        esac
+    done
+}
+
+draw_maintenance_menu() {
+    local cursor=$1
+    printf "${SCREEN_CLEAR}"
+    print_banner
+    echo -e "${C_BOLD}Choose operations to run:${C_RESET}"
+    echo ""
+    for i in "${!OPS_ORDER[@]}"; do
+        local key="${OPS_ORDER[$i]}"
+        local mark="[ ]"
+        if [ "${OPS_STATE[$key]}" = "true" ]; then
+            mark="[${C_GREEN}x${C_RESET}]"
+        fi
+        if [ "$i" -eq "$cursor" ]; then
+            echo -e "  ${C_CYAN}${C_BOLD}>${C_RESET} $mark ${C_CYAN}${C_BOLD}${OPS_LABEL[$key]}${C_RESET}"
+        else
+            echo -e "    $mark ${OPS_LABEL[$key]}"
+        fi
+    done
+    echo ""
+    echo -e "${C_DIM}Up/Down navigate  SPACE toggle  A select all  S deselect all${C_RESET}"
+    echo -e "${C_DIM}D defaults  ENTER run  Q back${C_RESET}"
+}
+
+maintenance_menu() {
+    load_operations
+    local cursor=0
+    local items_count=${#OPS_ORDER[@]}
+    printf "${CURSOR_HIDE}"
+    while true; do
+        draw_maintenance_menu "$cursor"
+        local key
+        key=$(read_key)
+        case "$key" in
+            UP)    cursor=$(( (cursor - 1 + items_count) % items_count )) ;;
+            DOWN)  cursor=$(( (cursor + 1) % items_count )) ;;
+            SPACE)
+                local op_key="${OPS_ORDER[$cursor]}"
+                if [ "${OPS_STATE[$op_key]}" = "true" ]; then
+                    OPS_STATE[$op_key]="false"
+                else
+                    OPS_STATE[$op_key]="true"
+                fi
+                ;;
+            a|A) for k in "${OPS_ORDER[@]}"; do OPS_STATE[$k]="true"; done ;;
+            s|S) for k in "${OPS_ORDER[@]}"; do OPS_STATE[$k]="false"; done ;;
+            d|D) load_operations ;;
+            ENTER)
+                printf "${CURSOR_SHOW}"
+                run_maintenance
+                pause
+                load_operations
+                printf "${CURSOR_HIDE}"
+                ;;
+            q|Q|ESC) printf "${CURSOR_SHOW}"; return ;;
         esac
     done
 }
 
 pause() {
     echo ""
-    read -rp "Нажмите Enter для продолжения..."
+    echo -e "${C_DIM}Press any key to continue...${C_RESET}"
+    read -rsn1
 }
 
 show_config() {
-    print_header
-    echo -e "${C_BOLD}Текущая конфигурация (${CONFIG_FILE}):${C_RESET}"
+    printf "${SCREEN_CLEAR}"
+    print_banner
+    echo -e "${C_BOLD}Current config:${C_RESET} ${CONFIG_FILE}"
     echo ""
     cat "$CONFIG_FILE"
 }
 
-maintenance_menu() {
-    load_operations
-    while true; do
-        print_header
-        echo -e "${C_BOLD}Выберите операции для выполнения:${C_RESET}"
-        echo ""
-        local i=1
-        for key in "${OPS_ORDER[@]}"; do
-            local mark="[ ]"
-            local color="$C_RESET"
-            if [ "${OPS_STATE[$key]}" = "true" ]; then
-                mark="${C_GREEN}[✓]${C_RESET}"
-                color="$C_GREEN"
-            fi
-            printf "  %2d) %b %b%s%b\n" "$i" "$mark" "$color" "${OPS_LABEL[$key]}" "$C_RESET"
-            i=$((i+1))
-        done
-        echo ""
-        echo -e "  ${C_CYAN}a)${C_RESET} Выбрать всё            ${C_CYAN}n)${C_RESET} Снять все галочки"
-        echo -e "  ${C_CYAN}d)${C_RESET} Сбросить к дефолту     ${C_CYAN}s)${C_RESET} ${C_BOLD}Запустить обслуживание${C_RESET}"
-        echo -e "  ${C_CYAN}b)${C_RESET} Назад в главное меню"
-        echo ""
-        read -rp "Команда (номер для переключения / a / n / d / s / b): " cmd
-
-        case "$cmd" in
-            a)
-                for key in "${OPS_ORDER[@]}"; do OPS_STATE[$key]="true"; done
-                ;;
-            n)
-                for key in "${OPS_ORDER[@]}"; do OPS_STATE[$key]="false"; done
-                ;;
-            d)
-                load_operations
-                ;;
-            s)
-                run_maintenance
-                pause
-                load_operations
-                ;;
-            b)
-                return
-                ;;
-            ''|*[!0-9]*)
-                warn "Неверная команда"
-                sleep 1
-                ;;
-            *)
-                local idx=$((cmd-1))
-                if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#OPS_ORDER[@]}" ]; then
-                    local key="${OPS_ORDER[$idx]}"
-                    if [ "${OPS_STATE[$key]}" = "true" ]; then
-                        OPS_STATE[$key]="false"
-                    else
-                        OPS_STATE[$key]="true"
-                    fi
-                else
-                    warn "Номер вне диапазона"
-                    sleep 1
-                fi
-                ;;
-        esac
-    done
-}
-
-stop_server() {
-    log "Остановка сервера..."
-    if [ "$SERVICE_TYPE" = "systemd" ]; then
-        if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-            systemctl stop "$SERVICE_NAME"
-            sleep 5
-        fi
-    elif [ "$SERVICE_TYPE" = "docker" ]; then
-        docker stop "$SERVICE_NAME" 2>/dev/null || true
-        sleep 5
-    elif [ "$SERVICE_TYPE" = "process" ]; then
-        pkill -f "$PROCESS_NAME" 2>/dev/null || true
-        sleep 5
+check_db_locked() {
+    if fuser "$DB_PATH" >/dev/null 2>&1; then
+        return 0
     fi
-
-    for i in {1..30}; do
-        if ! fuser "$DB_PATH" >/dev/null 2>&1; then
-            return 0
-        fi
-        log "БД заблокирована, ожидание... ($i/30)"
-        sleep 2
-    done
-    err "БД остаётся заблокированной"
     return 1
 }
 
-start_server() {
-    log "Запуск сервера..."
-    if [ "$SERVICE_TYPE" = "systemd" ]; then
-        systemctl start "$SERVICE_NAME"
-        sleep 3
-        if systemctl is-active --quiet "$SERVICE_NAME"; then
-            ok "Сервер запущен"
-        else
-            warn "Сервер не запустился, проверьте: systemctl status $SERVICE_NAME"
-        fi
-    elif [ "$SERVICE_TYPE" = "docker" ]; then
-        docker start "$SERVICE_NAME"
-        ok "Контейнер запущен"
-    else
-        warn "Тип сервиса '$SERVICE_TYPE' — запустите вручную"
+ensure_db_unlocked() {
+    if check_db_locked; then
+        err "DB is locked - another process is using the file"
+        err "Stop the server/game and try again"
+        return 1
     fi
+    return 0
 }
 
 create_backup() {
     if [ "$BACKUP_ENABLED" != "true" ]; then
-        warn "Бэкап отключён в конфигурации"
+        warn "Backup disabled in config"
         return 0
     fi
     mkdir -p "$BACKUP_DIR"
     local ts
     ts=$(date +%Y%m%d_%H%M%S)
     local backup_file="${BACKUP_DIR}/$(basename "$DB_PATH").${ts}.bak"
-    log "Создание резервной копии: $backup_file"
+    log "Creating backup: $backup_file"
     cp "$DB_PATH" "$backup_file"
 
     if [ "$BACKUP_COMPRESS" = "true" ]; then
         gzip "$backup_file"
         backup_file="${backup_file}.gz"
-        ok "Бэкап сжат: $backup_file"
+        ok "Backup compressed: $backup_file"
     else
-        ok "Бэкап создан: $backup_file"
+        ok "Backup created: $backup_file"
     fi
 
     find "$BACKUP_DIR" -name "$(basename "$DB_PATH").*.bak*" -mtime +"${RETENTION_DAYS}" -delete 2>/dev/null || true
-    log "Старые бэкапы (>${RETENTION_DAYS} дней) удалены"
+    log "Old backups (>${RETENTION_DAYS} days) removed"
     LAST_BACKUP="$backup_file"
 }
 
 backup_only() {
-    print_header
-    echo -e "${C_BOLD}Создание резервной копии${C_RESET}"
+    init_log_file
+    printf "${SCREEN_CLEAR}"
+    print_banner
+    echo -e "${C_BOLD}Creating backup${C_RESET}"
     echo ""
-    if ! stop_server; then
-        err "Не удалось остановить сервер"
+    if ! ensure_db_unlocked; then
         return 1
     fi
     create_backup
-    start_server
+    [ -n "$CURRENT_LOG_FILE" ] && log "Log saved: $CURRENT_LOG_FILE"
 }
 
 run_diagnostics() {
-    print_header
-    echo -e "${C_BOLD}Запуск диагностики${C_RESET}"
+    init_log_file
+    printf "${SCREEN_CLEAR}"
+    print_banner
+    echo -e "${C_BOLD}Running diagnostics${C_RESET}"
     echo ""
 
     if [ ! -f "$DB_PATH" ]; then
-        err "БД не найдена: $DB_PATH"
+        err "DB not found: $DB_PATH"
         return 1
     fi
 
     local tmp_db="/tmp/conan_diag_$$.db"
     local tmp_sql="/tmp/conan_diag_$$.sql"
 
-    log "Копирование БД для безопасной диагностики..."
+    log "Copying DB for safe diagnostics..."
     cp "$DB_PATH" "$tmp_db"
 
     sed \
@@ -308,15 +361,22 @@ run_diagnostics() {
         -e "s/{{INACTIVE_PLAYERS_LIMIT}}/${INACTIVE_PLAYERS_LIMIT}/g" \
         "${SQL_DIR}/diagnostics.sql" > "$tmp_sql"
 
-    "$SQLITE3_EXE" "$tmp_db" < "$tmp_sql"
+    if [ -n "$CURRENT_LOG_FILE" ]; then
+        "$SQLITE3_EXE" "$tmp_db" < "$tmp_sql" | tee -a "$CURRENT_LOG_FILE"
+    else
+        "$SQLITE3_EXE" "$tmp_db" < "$tmp_sql"
+    fi
 
     rm -f "$tmp_db" "$tmp_sql"
-    ok "Диагностика завершена"
+    ok "Diagnostics done"
+    [ -n "$CURRENT_LOG_FILE" ] && log "Log saved: $CURRENT_LOG_FILE"
 }
 
 run_maintenance() {
-    print_header
-    echo -e "${C_BOLD}Запуск обслуживания БД${C_RESET}"
+    init_log_file
+    printf "${SCREEN_CLEAR}"
+    print_banner
+    echo -e "${C_BOLD}Running DB maintenance${C_RESET}"
     echo ""
 
     local selected=()
@@ -327,30 +387,30 @@ run_maintenance() {
     done
 
     if [ ${#selected[@]} -eq 0 ]; then
-        warn "Не выбрано ни одной операции"
+        warn "No operations selected"
         return 1
     fi
 
-    echo -e "${C_YELLOW}Будут выполнены следующие операции:${C_RESET}"
+    echo -e "${C_YELLOW}The following operations will run:${C_RESET}"
     for key in "${selected[@]}"; do
-        echo -e "  ${C_GREEN}✓${C_RESET} ${OPS_LABEL[$key]}"
+        echo -e "  ${C_GREEN}x${C_RESET} ${OPS_LABEL[$key]}"
     done
     echo ""
 
-    echo -e "${C_RED}${C_BOLD}⚠  ВНИМАНИЕ: убедитесь, что у вас есть свежий ручной бэкап БД!${C_RESET}"
-    echo -e "${C_RED}   Автоматический бэкап не заменяет ваши собственные резервные копии.${C_RESET}"
+    echo -e "${C_RED}${C_BOLD}WARNING - Before running:${C_RESET}"
+    echo -e "${C_RED}  1. Stop the server or close the game${C_RESET}"
+    echo -e "${C_RED}  2. Make a manual backup of the DB${C_RESET}"
     echo ""
 
     if [ "$REQUIRE_CONFIRMATION" = "true" ]; then
-        read -rp "Продолжить? [y/N]: " confirm
+        read -rp "Server stopped and backup made? Continue? [y/N]: " confirm
         if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
-            warn "Отменено пользователем"
+            warn "Cancelled by user"
             return 1
         fi
     fi
 
-    if ! stop_server; then
-        err "Не удалось остановить сервер"
+    if ! ensure_db_unlocked; then
         return 1
     fi
 
@@ -359,14 +419,14 @@ run_maintenance() {
 
     local size_before
     size_before=$(du -h "$DB_PATH" | cut -f1)
-    log "Размер БД до: $size_before"
+    log "DB size before: $size_before"
 
     local combined_sql="/tmp/conan_maint_$$.sql"
     : > "$combined_sql"
     for key in "${selected[@]}"; do
         local sql_file="${SQL_DIR}/${OPS_FILE[$key]}"
         if [ ! -f "$sql_file" ]; then
-            warn "SQL-файл не найден: $sql_file (пропуск)"
+            warn "SQL file not found: $sql_file (skip)"
             continue
         fi
         sed \
@@ -376,19 +436,28 @@ run_maintenance() {
         echo "" >> "$combined_sql"
     done
 
-    log "Выполнение SQL-операций..."
-    if "$SQLITE3_EXE" "$DB_PATH" < "$combined_sql"; then
-        ok "Обслуживание завершено успешно"
+    log "Running SQL operations..."
+    local sql_success=0
+    if [ -n "$CURRENT_LOG_FILE" ]; then
+        "$SQLITE3_EXE" "$DB_PATH" < "$combined_sql" 2>&1 | tee -a "$CURRENT_LOG_FILE"
+        sql_success=${PIPESTATUS[0]}
     else
-        err "Ошибка при обслуживании!"
+        "$SQLITE3_EXE" "$DB_PATH" < "$combined_sql"
+        sql_success=$?
+    fi
+
+    if [ "$sql_success" -eq 0 ]; then
+        ok "Maintenance completed successfully"
+    else
+        err "Maintenance failed!"
         if [ -n "$LAST_BACKUP" ] && [ -f "$LAST_BACKUP" ]; then
-            warn "Восстановление из бэкапа: $LAST_BACKUP"
+            warn "Restoring from backup: $LAST_BACKUP"
             if [[ "$LAST_BACKUP" == *.gz ]]; then
                 gunzip -c "$LAST_BACKUP" > "$DB_PATH"
             else
                 cp "$LAST_BACKUP" "$DB_PATH"
             fi
-            ok "БД восстановлена из бэкапа"
+            ok "DB restored from backup"
         fi
     fi
 
@@ -396,19 +465,22 @@ run_maintenance() {
 
     local size_after
     size_after=$(du -h "$DB_PATH" | cut -f1)
-    log "Размер БД после: $size_after"
+    log "DB size after: $size_after"
 
-    start_server
+    [ -n "$CURRENT_LOG_FILE" ] && log "Log saved: $CURRENT_LOG_FILE"
+
+    echo ""
+    echo -e "${C_GREEN}${C_BOLD}Done.${C_RESET} ${C_DIM}You can start the server/game now.${C_RESET}"
 }
 
 if [ ! -f "$DB_PATH" ]; then
-    err "БД не найдена: $DB_PATH"
-    err "Проверьте путь в $CONFIG_FILE"
+    err "DB not found: $DB_PATH"
+    err "Check the path in $CONFIG_FILE"
     exit 1
 fi
 
 if ! command -v "$SQLITE3_EXE" >/dev/null 2>&1; then
-    err "sqlite3 не найден ($SQLITE3_EXE). Установите: apt install sqlite3"
+    err "sqlite3 not found ($SQLITE3_EXE). Install: apt install sqlite3"
     exit 1
 fi
 
